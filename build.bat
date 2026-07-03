@@ -18,7 +18,7 @@ copy /y temp.empty os.flp
 :: 3. 写入 boot + kernel
 copy /b boot.bin + kernel.bin %IMAGE%
 
-del temp.empty
+del temp.empty boot.bin kernel.bin
 
 echo.
 echo ? 构建完成！镜像：%IMAGE%

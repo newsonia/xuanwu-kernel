@@ -1,17 +1,16 @@
-; XuanWu Kernel v0.0.16 32-bit Protected Mode Core
-; Flat memory model, pure assembly, ready to link with C later
-; Load physical address fixed: 0x10000 (matches bootloader ES:BX target)
-; Migration Changelog v0.0.16:
-; 1. Port entire 0.0.15 real-mode shell logic to 32-bit protected mode
-; 2. Remove all BIOS real-mode interrupts, implement direct hardware port IO
-; 3. Replace segmented addressing with flat linear memory addressing
-; 4. Split code/data/bss sections for standard ELF linking support
-; 5. Keep all original features: 64-byte input buffer, str_cmp, ESC clear, backspace, ver command
-; 6. No bootloader modification required, fully decoupled boot & kernel layer
-; Fix v0.0.16:
-; 1. Move initialized variables from .bss to .data to eliminate nobits warning
-; 2. Rewrite keyboard getkey: convert scan code to ASCII, fix key mismatch & dead keys
-; 3. Add Shift modifier support for uppercase & symbols
+; ==============================================
+; XuanWu Kernel 玄乌内核 v0.0.16 32位保护模式
+; 开发模式：人工架构设计 + AI辅助汇编代码生成
+; 运行环境：x86 32位裸机，VGA 80×25文本模式
+; 当前完成功能：
+; 1. GDT开启32位保护模式，A20地址线启用
+; 2. 端口键盘驱动，支持大小写、退格、回车、ESC
+; 3. VGA文本渲染、光标位置管理
+; 4. 输入缓冲区 + 字符串比对str_cmp
+; 5. Shell命令解析：ver（版本）、help（帮助列表）
+; 已知局限：终端排版不标准、无报错提示、无扩展命令
+; 开源协议：MIT，允许Fork修改，优质PR可合并主分支
+; ==============================================
 org 0x10000
 bits 32
 
@@ -288,7 +287,6 @@ set_cursor:
     out dx, al
     ret
 ;====================字符串比较函数====================
-;====================字符串比较函数====================
 str_cmp:
 .cmp_loop:
     mov al, byte [esi]
@@ -321,26 +319,46 @@ parse_command:
     cmp al, 1
     je show_version
 
+    ; 匹配help
+    lea edi, [cmd_help]
+    call str_cmp
+    cmp al, 1
+    je show_help
+
     ; 无匹配命令，正常换行出$
     call enter_line
     jmp kernel_main
 
 show_version:
-    ; 打印版本文本
-    mov eax, dword [row]
+    ; 修复：单字节row转32位计算偏移，1行=80字符×2字节=160
+    xor eax, eax
+    mov al, byte [row]
     mov ebx, 160
     mul ebx
     mov edi, eax
     lea esi, [ver_out]
     call print_str
-    ; 手动下移一行、重置光标，不调用enter_line避免重复$
     inc byte [row]
     mov byte [col], 0
     mov byte [buf_ptr], 0
-    ; 手动输出单个提示符$
     mov esi, prompt
     call print_str
     call set_cursor
+    jmp kernel_main
+
+show_help:
+    xor eax, eax
+    mov al, byte [row]
+    mov ebx, 160
+    mul ebx
+    mov edi, eax
+    lea esi, [help_out]
+    call print_str
+    inc byte [row]
+    mov byte [col], 0
+    mov byte [buf_ptr], 0
+    mov esi, prompt
+    call print_str
     jmp kernel_main
 
 ; 可读写全局变量（BIN平铺）
@@ -353,7 +371,9 @@ shift_down  db 0         ; Shift按键按下状态标记
 msg_kernel  db 'XuanWu Kernel 0.0.16 ', 0   ; 内核开机提示文本
 prompt      db '$ ', 0                      ; 命令行提示符
 cmd_ver     db 'ver', 0
+cmd_help    db 'help', 0
 ver_out     db 'XuanWu Kernel v0.0.16', 0
+help_out    db 'Available commands: ver, help', 0
 
 ; US QWERTY Scan Code Set 1 -> ASCII (No Shift)
 keymap_no_shift:
@@ -375,11 +395,9 @@ db 0,'A','S','D','F','G','H','J','K','L',':','"','~',0
 db '|','Z','X','C','V','B','N','M','<','>','?',0
 times 128 db 0
 
-
-
 ; 停机保护
 kernel_halt:
-    jmp kernel_halt
+jmp kernel_halt
 	
 	; 未初始化缓冲区，放在文件最后
 input_buf times 64 db 0
