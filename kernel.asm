@@ -15,24 +15,19 @@
 org 0x10000
 bits 32
 
-; --------------------------
-; Code Section
-; --------------------------
-section .text
-global kernel_start
-
 kernel_start:
-    ; Stack already initialized by bootloader at ESP=0x200000
-    ; No DS/ES reload needed, bootloader already set flat data segment selector 0x10
+    ; 栈由引导程序预先初始化在 ESP=0x200000
+    ; 无需重新加载DS/ES段寄存器，引导程序已配置平面模型段选择子0x10
 
-    ; ============ Flush residual keyboard buffer at startup ============
+    ; ============ 清空开机残留键盘缓冲区 ============
 flush_kb:
-    in al, 0x64         ; Read keyboard status port
-    test al, 1          ; Check if data ready flag set
+    in al, 0x64
+    test al, 1
     jz kb_end
-    in al, 0x60         ; Discard leftover scan code
+    in al, 0x60
     jmp flush_kb
 kb_end:
+; 后续原有代码不变
 
     ; ============ 1 second startup delay (PIT timer port-based) ============
     mov ecx, 10000000
@@ -74,7 +69,7 @@ kernel_main:
     ; Prioritize special control key handling
     cmp al, 0x1B        ; ESC key: trigger full screen clear
     je do_clear
-    cmp al, 0x0D        ; Enter key: parse input command string
+    cmp al, 0x0D
     je parse_command
     cmp al, 0x08        ; Backspace key: delete single character
     je backspace
@@ -104,7 +99,7 @@ skip_buf_write:
     call putc
     call set_cursor
     jmp kernel_main
-
+	
 ;==================== New Line Routine (Reset input buffer & column) ====================
 enter_line:
     mov byte [buf_ptr], 0
@@ -162,16 +157,12 @@ key_wait:
 
     in al, 0x60         ; Raw scan code from port 0x60
     mov bl, al
+    mov ah, al
 
     ; Filter key release events (bit7 = 0x80)
     test bl, 0x80
     jnz handle_release
-
-    ; Detect left / right Shift press
-    cmp bl, 0x2A
-    je shift_press
-    cmp bl, 0x36
-    je shift_press
+    and bl, 0x7F
 
     ; Skip extended key prefix 0xE0 (arrows, pgup etc.)
     cmp bl, 0xE0
@@ -185,6 +176,12 @@ key_wait:
     cmp bl, 0x1C    ; Enter scan code
     je ret_enter
 
+    ; Detect left / right Shift press
+    cmp bl, 0x2A
+    je shift_press
+    cmp bl, 0x36
+    je shift_press
+
     ; Convert scan code to printable ASCII
     mov al, bl
     mov cl, byte [shift_down]
@@ -196,8 +193,12 @@ use_no_shift:
     lea esi, [keymap_no_shift]
 get_char:
     mov al, byte [esi + ebx]
-    test al, al      ; Empty mapping = ignore key
+    test al, al
     jz key_wait
+    ret
+
+ret_enter:
+    mov al,0x0D
     ret
 
 ; Shift key pressed mark
@@ -225,9 +226,7 @@ ret
 ret_backspace:
 mov al, 0x08
 ret
-ret_enter:
-mov al, 0x0D
-ret
+
 
 ;==================== Helper: Write single printable char to VGA (Yellow 0x0E) ====================
 putc:
@@ -288,101 +287,73 @@ set_cursor:
     mov al, al
     out dx, al
     ret
-
-;==================== Helper: String Compare str_cmp ====================
-; Input: esi = string1, edi = string2
-; Output: al = 1 if identical, al = 0 if mismatch
+;====================字符串比较函数====================
+;====================字符串比较函数====================
 str_cmp:
 .cmp_loop:
-mov al, byte [esi]
-mov bl, byte [edi]
-cmp al, bl
-jne .not_equal
-test al, al
-jz .equal_end
-inc esi
-inc edi
-jmp .cmp_loop
-.not_equal:
-mov al, 0
-ret
-.equal_end:
-mov al, 1
-ret
+    mov al, byte [esi]
+    mov bl, byte [edi]
+    cmp al, bl
+    jne .diff
+    test al, al
+    jz .match_ok
+    inc esi
+    inc edi
+    jmp .cmp_loop
+.diff:
+    mov al, 0
+    ret
+.match_ok:
+    mov al, 1
+    ret
 
-;==================== Command Parser Routine ====================
 parse_command:
-    ; Append null terminator to input buffer to avoid overflow
+    ; 输入末尾补0
     mov bl, byte [buf_ptr]
-    cmp bl, 63
-    jb safe_zero
-    mov bl, 63
-safe_zero:
     lea esi, [input_buf]
     add esi, ebx
     mov byte [esi], 0
     lea esi, [input_buf]
 
-    ; Match "ver" command
+    ; 匹配ver
     lea edi, [cmd_ver]
     call str_cmp
     cmp al, 1
-    je print_ver
+    je show_version
 
-    ; Uncomment below block to enable help command later
-    ; lea edi, [cmd_help]
-    ; call str_cmp
-    ; cmp al, 1
-    ; je print_help
+    ; 无匹配命令，正常换行出$
+    call enter_line
+    jmp kernel_main
 
-    ; No matching command, jump to new line
-    jmp cmd_end
-
-print_ver:
+show_version:
+    ; 打印版本文本
     mov eax, dword [row]
     mov ebx, 160
     mul ebx
     mov edi, eax
-    lea esi, [ver_text]
+    lea esi, [ver_out]
     call print_str
-    jmp cmd_end
-
-;print_help:
-;    mov eax, dword [row]
-;    mov ebx, 160
-;    mul ebx
-;    mov edi, eax
-;    lea esi, [help_text]
-;    call print_str
-;    jmp cmd_end
-
-cmd_end:
-    call enter_line
+    ; 手动下移一行、重置光标，不调用enter_line避免重复$
+    inc byte [row]
+    mov byte [col], 0
+    mov byte [buf_ptr], 0
+    ; 手动输出单个提示符$
+    mov esi, prompt
+    call print_str
+    call set_cursor
     jmp kernel_main
 
-; Infinite halt safety trap (never executed in normal flow)
-kernel_halt:
-    jmp kernel_halt
+; 可读写全局变量（BIN平铺）
+row         db 1         ; 当前光标行号
+col         db 2         ; 当前光标列号
+buf_ptr     db 0         ; 输入缓冲区字符计数
+shift_down  db 0         ; Shift按键按下状态标记
 
-; --------------------------
-; Read-write initialized data section
-; --------------------------
-section .data
-row         db 1
-col         db 2
-buf_ptr     db 0
-shift_down  db 0   ; Track shift key state
-
-; --------------------------
-; Read-only Constant Data Section
-; --------------------------
-section .rodata
-msg_kernel  db 'XuanWu Kernel 0.0.16 ', 0
-prompt      db '$ ', 0
+; 只读基础字符串
+msg_kernel  db 'XuanWu Kernel 0.0.16 ', 0   ; 内核开机提示文本
+prompt      db '$ ', 0                      ; 命令行提示符
 cmd_ver     db 'ver', 0
-ver_text    db '0.0.16', 0
-;cmd_help     db 'help', 0
-;help_text    db 'help command', 0
+ver_out     db 'XuanWu Kernel v0.0.16', 0
 
 ; US QWERTY Scan Code Set 1 -> ASCII (No Shift)
 keymap_no_shift:
@@ -404,8 +375,11 @@ db 0,'A','S','D','F','G','H','J','K','L',':','"','~',0
 db '|','Z','X','C','V','B','N','M','<','>','?',0
 times 128 db 0
 
-; --------------------------
-; Uninitialized Global Variable Section
-; --------------------------
-section .bss
-input_buf   resb 64
+
+
+; 停机保护
+kernel_halt:
+    jmp kernel_halt
+	
+	; 未初始化缓冲区，放在文件最后
+input_buf times 64 db 0
