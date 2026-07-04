@@ -330,7 +330,10 @@ parse_command:
     jmp kernel_main
 
 show_version:
-    ; 修复：单字节row转32位计算偏移，1行=80字符×2字节=160
+    ; 手动换行，仅row+1、col置0，不打印$
+    inc byte [row]
+    mov byte [col], 0
+
     xor eax, eax
     mov al, byte [row]
     mov ebx, 160
@@ -338,15 +341,16 @@ show_version:
     mov edi, eax
     lea esi, [ver_out]
     call print_str
-    inc byte [row]
-    mov byte [col], 0
-    mov byte [buf_ptr], 0
-    mov esi, prompt
-    call print_str
+
+    call enter_line
     call set_cursor
     jmp kernel_main
 
 show_help:
+    ; 手动换行，仅row+1、col置0，不打印$
+    inc byte [row]
+    mov byte [col], 0
+	
     xor eax, eax
     mov al, byte [row]
     mov ebx, 160
@@ -354,11 +358,10 @@ show_help:
     mov edi, eax
     lea esi, [help_out]
     call print_str
-    inc byte [row]
-    mov byte [col], 0
-    mov byte [buf_ptr], 0
-    mov esi, prompt
-    call print_str
+
+    ; 统一复用enter_line做换行、清缓冲区、输出$提示符
+    call enter_line
+    call set_cursor
     jmp kernel_main
 
 ; 可读写全局变量（BIN平铺）
@@ -399,5 +402,5 @@ times 128 db 0
 kernel_halt:
 jmp kernel_halt
 	
-	; 未初始化缓冲区，放在文件最后
+; 未初始化缓冲区，放在文件最后
 input_buf times 64 db 0
