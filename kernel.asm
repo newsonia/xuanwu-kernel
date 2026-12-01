@@ -11,9 +11,9 @@
 ; 已知局限：终端排版不标准、无报错提示、无扩展命令
 ; 开源协议：MIT，允许Fork修改，优质PR可合并主分支
 ; ==============================================
-org 0x10000
 bits 32
-
+extern kmain         ; 新增：告诉汇编 kmain 在C目标文件里
+global kernel_start   ; 必须是这一行！！
 kernel_start:
     ; 栈由引导程序预先初始化在 ESP=0x200000
     ; 无需重新加载DS/ES段寄存器，引导程序已配置平面模型段选择子0x10
@@ -26,8 +26,10 @@ flush_kb:
     in al, 0x60
     jmp flush_kb
 kb_end:
-; 后续原有代码不变
-
+    ; =========【切换开关】=========
+    and esp, 0xFFFFFFF0    ; ✅ 强制16字节栈对齐，GCC硬性要求
+    ; =========【切换开关】取消注释下面一行，就进入C代码；注释就继续跑原来汇编Shell=========
+    call kmain
     ; ============ 1 second startup delay (PIT timer port-based) ============
     mov ecx, 10000000
 delay_loop:
@@ -63,7 +65,7 @@ delay_loop:
 
 ;==================== Main Input Loop ====================
 kernel_main:
-    call getkey
+    call getkey_internal
 
     ; Prioritize special control key handling
     cmp al, 0x1B        ; ESC key: trigger full screen clear
@@ -98,7 +100,7 @@ skip_buf_write:
     call putc
     call set_cursor
     jmp kernel_main
-	
+
 ;==================== New Line Routine (Reset input buffer & column) ====================
 enter_line:
     mov byte [buf_ptr], 0
@@ -147,41 +149,38 @@ do_clear:
     jmp kernel_main
 
 ;==================== Helper: Read valid ASCII char from keyboard port ====================
-getkey:
+getkey_internal:
+    push ebx
+    push esi
+    push edi
 key_wait:
-    ; Wait until keyboard data ready
     in al, 0x64
     test al, 1
     jz key_wait
 
-    in al, 0x60         ; Raw scan code from port 0x60
+    in al, 0x60
     mov bl, al
     mov ah, al
 
-    ; Filter key release events (bit7 = 0x80)
     test bl, 0x80
     jnz handle_release
     and bl, 0x7F
 
-    ; Skip extended key prefix 0xE0 (arrows, pgup etc.)
     cmp bl, 0xE0
     je key_wait
 
-    ; Special fixed control keys
-    cmp bl, 0x01    ; ESC scan code
+    cmp bl, 0x01    ; ESC
     je ret_esc
-    cmp bl, 0x0E    ; Backspace scan code
+    cmp bl, 0x0E    ; Backspace
     je ret_backspace
-    cmp bl, 0x1C    ; Enter scan code
+    cmp bl, 0x1C    ; Enter
     je ret_enter
 
-    ; Detect left / right Shift press
     cmp bl, 0x2A
     je shift_press
     cmp bl, 0x36
     je shift_press
 
-    ; Convert scan code to printable ASCII
     mov al, bl
     mov cl, byte [shift_down]
     test cl, 1
@@ -194,18 +193,16 @@ get_char:
     mov al, byte [esi + ebx]
     test al, al
     jz key_wait
-    ret
+    jmp gk_exit_ok
 
 ret_enter:
     mov al,0x0D
-    ret
+    jmp gk_exit_ok
 
-; Shift key pressed mark
 shift_press:
     mov byte [shift_down], 1
     jmp key_wait
 
-; Process key release event
 handle_release:
     mov bl, al
     and bl, 0x7F
@@ -218,14 +215,18 @@ shift_release:
     mov byte [shift_down], 0
     jmp key_wait
 
-; Return fixed ASCII for control keys
 ret_esc:
-mov al, 0x1B
-ret
+    mov al, 0x1B
+    jmp gk_exit_ok
 ret_backspace:
-mov al, 0x08
-ret
+    mov al, 0x08
+    jmp gk_exit_ok
 
+gk_exit_ok:
+    pop edi
+    pop esi
+    pop ebx
+    ret
 
 ;==================== Helper: Write single printable char to VGA (Yellow 0x0E) ====================
 putc:
@@ -251,6 +252,7 @@ print_next:
     ret
 
 ;==================== Helper: Clear entire 80x25 VGA text buffer ====================
+global clear_screen
 clear_screen:
     push edi
     mov edi, 0
@@ -263,6 +265,7 @@ clear_loop:
     ret
 
 ;==================== Helper: Sync hardware cursor to (row, col) coordinate ====================
+global set_cursor
 set_cursor:
     ; Calculate linear cursor offset = row * 80 + col
     mov eax, dword [row]
@@ -283,9 +286,34 @@ set_cursor:
     mov al, 0x0F
     out dx, al
     mov dx, 0x3D5
-    mov al, al
+    mov al, ah
     out dx, al
     ret
+
+;==================== Helper: Set cursor shape (top scanline, bottom scanline) ====================
+global set_cursor_shape
+set_cursor_shape:
+    push ebp
+    mov ebp, esp
+    push dx
+    mov al, [ebp+8]
+    mov dx, 0x3D4
+    mov al, 0x0A
+    out dx, al
+    mov dx, 0x3D5
+    mov al, [ebp+12]
+    out dx, al
+
+    mov dx, 0x3D4
+    mov al, 0x0B
+    out dx, al
+    mov dx, 0x3D5
+    mov al, [ebp+12]
+    out dx, al
+    pop dx
+    pop ebp
+    ret
+
 ;====================字符串比较函数====================
 str_cmp:
 .cmp_loop:
@@ -350,7 +378,7 @@ show_help:
     ; 手动换行，仅row+1、col置0，不打印$
     inc byte [row]
     mov byte [col], 0
-	
+
     xor eax, eax
     mov al, byte [row]
     mov ebx, 160
@@ -401,6 +429,38 @@ times 128 db 0
 ; 停机保护
 kernel_halt:
 jmp kernel_halt
-	
+
 ; 未初始化缓冲区，放在文件最后
 input_buf times 64 db 0
+
+;===== 导出接口，给C调用 =====
+global outb
+global inb
+global getkey
+global clear_screen
+global set_cursor
+global set_cursor_shape
+
+outb:
+    push ebp
+    mov ebp,esp
+    mov dx,[ebp+8]
+    mov al,[ebp+12]
+    out dx,al
+    pop ebp
+    ret
+
+inb:
+    push ebp
+    mov ebp,esp
+    mov dx,[ebp+8]
+    in al,dx
+    pop ebp
+    ret
+
+getkey:
+    push ebp
+    mov ebp,esp
+    call getkey_internal
+    pop ebp
+    ret
