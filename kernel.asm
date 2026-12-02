@@ -437,6 +437,7 @@ input_buf times 64 db 0
 global outb
 global inb
 global getkey
+global kb_poll        ; 新增
 global clear_screen
 global set_cursor
 global set_cursor_shape
@@ -462,5 +463,90 @@ getkey:
     push ebp
     mov ebp,esp
     call getkey_internal
+    pop ebp
+    ret
+; ===== 给C用：非阻塞键盘查询，无按键返回0，有按键返回ASCII =====
+kb_poll:
+    push ebp
+    mov ebp,esp
+    push ebx
+    push esi
+    push edi
+
+    ; 检查键盘有没有数据
+    in al, 0x64
+    test al, 1
+    jz kb_poll_nokey
+
+    in al, 0x60
+    mov bl, al        ; bl = 原始扫描码
+
+    test bl, 0x80
+    jnz kb_poll_release
+    and bl, 0x7F
+
+    xor ebx, ebx
+    mov bl, al
+
+    cmp bl, 0xE0
+    je kb_poll_nokey
+
+    cmp bl, 0x01
+    je kb_poll_ret_esc
+    cmp bl, 0x0E
+    je kb_poll_ret_bs
+    cmp bl, 0x1C
+    je kb_poll_ret_enter
+
+    cmp bl, 0x2A
+    je kb_poll_shift_on
+    cmp bl, 0x36
+    je kb_poll_shift_on
+
+    mov cl, byte [shift_down]
+    test cl, 1
+    jz kb_poll_noshift
+    lea esi, [keymap_shift]
+    jmp kb_poll_fetch_char
+kb_poll_noshift:
+    lea esi, [keymap_no_shift]
+kb_poll_fetch_char:
+    mov al, byte [esi + ebx]
+    test al, al
+    jz kb_poll_nokey
+    jmp kb_poll_ok
+
+; 松开分支：bl保存着原始扫描码，直接用bl处理
+kb_poll_release:
+    and bl, 0x7F
+    cmp bl, 0x2A
+    je kb_poll_shift_off
+    cmp bl, 0x36
+    je kb_poll_shift_off
+    jmp kb_poll_nokey
+
+kb_poll_ret_enter:
+    mov al,0x0D
+    jmp kb_poll_ok
+kb_poll_shift_on:
+    mov byte [shift_down], 1
+    jmp kb_poll_nokey
+kb_poll_shift_off:
+    mov byte [shift_down], 0
+    jmp kb_poll_nokey
+kb_poll_ret_esc:
+    mov al, 0x1B
+    jmp kb_poll_ok
+kb_poll_ret_bs:
+    mov al, 0x08
+    jmp kb_poll_ok
+
+kb_poll_nokey:
+    mov al, 0
+kb_poll_ok:
+kb_poll_exit:
+    pop edi
+    pop esi
+    pop ebx
     pop ebp
     ret
