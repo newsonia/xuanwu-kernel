@@ -4,7 +4,7 @@
 ; 运行环境：x86 32位裸机，VGA 80×25文本模式
 ; 当前完成功能：
 ; 1. GDT开启32位保护模式，A20地址线启用
-; 2. 端口键盘驱动，支持大小写、退格、回车、ESC
+; 2. 端口键盘驱动，支持大小写、退格、回车、ESC、空格
 ; 3. VGA文本渲染、光标位置管理
 ; 4. 输入缓冲区 + 字符串比对str_cmp
 ; 5. Shell命令解析：ver（版本）、help（帮助列表）
@@ -175,6 +175,8 @@ key_wait:
     je ret_backspace
     cmp bl, 0x1C    ; Enter
     je ret_enter
+    cmp bl, 0x39    ; Space
+    je ret_space
 
     cmp bl, 0x2A
     je shift_press
@@ -197,6 +199,10 @@ get_char:
 
 ret_enter:
     mov al,0x0D
+    jmp gk_exit_ok
+
+ret_space:
+    mov al, 0x20
     jmp gk_exit_ok
 
 shift_press:
@@ -264,16 +270,14 @@ clear_loop:
     pop edi
     ret
 
-;==================== Helper: Sync hardware cursor to (row, col) coordinate ====================
 global set_cursor
 set_cursor:
-    ; Calculate linear cursor offset = row * 80 + col
-    mov eax, dword [row]
-    mov ebx, 80
-    mul ebx
-    add eax, dword [col]
+    push ebp
+    mov ebp, esp
+    push dx
+    push ax
 
-    ; Send high byte to VGA CRTC register 0x0E
+    mov eax, [ebp+8]   ; 16bit 位置，放在 ax
     mov dx, 0x3D4
     mov al, 0x0E
     out dx, al
@@ -281,13 +285,16 @@ set_cursor:
     mov al, ah
     out dx, al
 
-    ; Send low byte to VGA CRTC register 0x0F
     mov dx, 0x3D4
     mov al, 0x0F
     out dx, al
     mov dx, 0x3D5
-    mov al, ah
+    mov al, [ebp+8]
     out dx, al
+
+    pop ax
+    pop dx
+    pop ebp
     ret
 
 ;==================== Helper: Set cursor shape (top scanline, bottom scanline) ====================
@@ -296,12 +303,12 @@ set_cursor_shape:
     push ebp
     mov ebp, esp
     push dx
-    mov al, [ebp+8]
+    ; [ebp+8] = top, [ebp+12] = bottom
     mov dx, 0x3D4
     mov al, 0x0A
     out dx, al
     mov dx, 0x3D5
-    mov al, [ebp+12]
+    mov al, [ebp+8]
     out dx, al
 
     mov dx, 0x3D4
@@ -437,7 +444,7 @@ input_buf times 64 db 0
 global outb
 global inb
 global getkey
-global kb_poll        ; 新增
+global kb_poll
 global clear_screen
 global set_cursor
 global set_cursor_shape
@@ -465,6 +472,7 @@ getkey:
     call getkey_internal
     pop ebp
     ret
+
 ; ===== 给C用：非阻塞键盘查询，无按键返回0，有按键返回ASCII =====
 kb_poll:
     push ebp
@@ -497,6 +505,8 @@ kb_poll:
     je kb_poll_ret_bs
     cmp bl, 0x1C
     je kb_poll_ret_enter
+    cmp bl, 0x39
+    je kb_poll_ret_space
 
     cmp bl, 0x2A
     je kb_poll_shift_on
@@ -527,6 +537,9 @@ kb_poll_release:
 
 kb_poll_ret_enter:
     mov al,0x0D
+    jmp kb_poll_ok
+kb_poll_ret_space:
+    mov al, 0x20
     jmp kb_poll_ok
 kb_poll_shift_on:
     mov byte [shift_down], 1

@@ -24,6 +24,17 @@ static int strcmp(const char *a, const char *b)
     return (unsigned char)*a - (unsigned char)*b;
 }
 
+static int strncmp(const char *a, const char *b, size_t n)
+{
+    while (n-- > 0 && *a && *b && *a == *b)
+    {
+        a++;
+        b++;
+    }
+    if (n == (size_t)-1) return 0;
+    return (unsigned char)*a - (unsigned char)*b;
+}
+
 static void putc(char ch, size_t *cx, size_t *cy)
 {
     if (ch == '\n')
@@ -54,28 +65,18 @@ static void print(const char *s, size_t *cx, size_t *cy)
 
 static void run_cmd(const char *cmdline, size_t *cx, size_t *cy)
 {
-    const char *cmd = cmdline;
-    const char *arg = NULL;
     const char *p = cmdline;
+    const char *arg = NULL;
 
-    // 找到第一个非空白后的空格，分割命令和参数
-    while (*p)
-    {
-        if (*p == ' ')
-        {
-            p++;
-            while (*p == ' ') p++;
-            if (*p != '\0')
-                arg = p;
-            break;
-        }
+    // 跳过命令，找到第一个参数
+    while (*p && *p != ' ')
         p++;
-    }
+    while (*p == ' ')
+        p++;
+    if (*p != '\0')
+        arg = p;
 
-    // 先比较命令，到空格为止
-    size_t cmd_len = 0;
-    while (cmd[cmd_len] && cmd[cmd_len] != ' ') cmd_len++;
-    if (cmd_len == 5 && strcmp(cmd, "uname") == 0)
+    if (strncmp(cmdline, "uname", 5) == 0 && (cmdline[5] == ' ' || cmdline[5] == '\0'))
     {
         if (arg == NULL)
         {
@@ -89,12 +90,20 @@ static void run_cmd(const char *cmdline, size_t *cx, size_t *cy)
         {
             print("0.0.16\n", cx, cy);
         }
+        else if (strcmp(arg, "-m") == 0)
+        {
+            print("i386\n", cx, cy);
+        }
+        else if (strcmp(arg, "-a") == 0)
+        {
+            print("XuanWu 0.0.16 i386\n", cx, cy);
+        }
         else
         {
             print("uname: invalid option\n", cx, cy);
         }
     }
-    else if (cmd_len == 4 && strcmp(cmd, "help") == 0)
+    else if (strcmp(cmdline, "help") == 0)
     {
         print("built-in: uname, help\n", cx, cy);
     }
@@ -113,9 +122,8 @@ void kmain(void)
 
     clear_screen();
     set_cursor_shape(6, 7);
-
-    print("=== C Shell XuanWu Kernel ===\n", &cursor_x, &cursor_y);
-    print("$ ", &cursor_x, &cursor_y);
+    print("Last login: Tue Dec  8 03:49:05 on ttys000\n", &cursor_x, &cursor_y);
+    print("XuanWu ~ % ", &cursor_x, &cursor_y);
 
     uint16_t pos = (uint16_t)(cursor_y * WIDTH + cursor_x);
     set_cursor(pos);
@@ -131,7 +139,7 @@ void kmain(void)
             cursor_x = 0;
             cursor_y = 0;
             buf_idx = 0;
-            print("$ ", &cursor_x, &cursor_y);
+            print("XuanWu ~ % ", &cursor_x, &cursor_y);
             pos = (uint16_t)(cursor_y * WIDTH + cursor_x);
             set_cursor(pos);
             continue;
@@ -142,7 +150,7 @@ void kmain(void)
             buf[buf_idx] = 0;
             run_cmd(buf, &cursor_x, &cursor_y);
             buf_idx = 0;
-            print("$ ", &cursor_x, &cursor_y);
+            print("XuanWu ~ % ", &cursor_x, &cursor_y);
             pos = (uint16_t)(cursor_y * WIDTH + cursor_x);
             set_cursor(pos);
             continue;
