@@ -14,6 +14,84 @@ extern void set_cursor(uint16_t pos);
 #define HEIGHT 25
 #define BUF_LEN 64
 
+#define PAGE_SIZE 4096
+#define PMM_MAX_PHYS 0x40000000UL
+
+static uint8_t pmm_bitmap[PMM_MAX_PHYS / PAGE_SIZE / 8];
+
+static void vga_putc(char ch, size_t *cx, size_t *cy);
+static void print(const char *s, size_t *cx, size_t *cy);
+static void print_dec(uint32_t val, size_t *cx, size_t *cy);
+
+static void pmm_mark_used(uintptr_t phys)
+{
+    size_t idx = phys / PAGE_SIZE;
+    pmm_bitmap[idx / 8] |= (1U << (idx % 8));
+}
+
+static void pmm_mark_free(uintptr_t phys)
+{
+    size_t idx = phys / PAGE_SIZE;
+    pmm_bitmap[idx / 8] &= ~(1U << (idx % 8));
+}
+
+uintptr_t pmm_alloc_page(void)
+{
+    for (size_t i = 0; i < sizeof(pmm_bitmap) * 8; i++)
+    {
+        if (!(pmm_bitmap[i / 8] & (1U << (i % 8))))
+        {
+            uintptr_t a = i * PAGE_SIZE;
+            pmm_mark_used(a);
+            return a;
+        }
+    }
+    return 0;
+}
+
+void pmm_free_page(uintptr_t phys)
+{
+    pmm_mark_free(phys);
+}
+
+static void pmm_init(void)
+{
+    for (size_t i = 0; i < sizeof(pmm_bitmap); i++)
+        pmm_bitmap[i] = 0xFF;
+
+    for (uintptr_t a = 0x100000; a < 0x400000; a += PAGE_SIZE)
+    {
+        pmm_mark_free(a);
+    }
+
+    uintptr_t bm_start = (uintptr_t)pmm_bitmap;
+    uintptr_t bm_end = bm_start + sizeof(pmm_bitmap);
+    for (uintptr_t a = bm_start; a < bm_end; a += PAGE_SIZE)
+    {
+        pmm_mark_used(a);
+    }
+}
+
+static void print_dec(uint32_t val, size_t *cx, size_t *cy)
+{
+    if (val == 0)
+    {
+        vga_putc('0', cx, cy);
+        return;
+    }
+    char buf[10];
+    int p = 0;
+    while (val > 0)
+    {
+        buf[p++] = '0' + (val % 10);
+        val /= 10;
+    }
+    while (p > 0)
+    {
+        vga_putc(buf[--p], cx, cy);
+    }
+}
+
 static int strcmp(const char *a, const char *b)
 {
     while (*a && *b && *a == *b)
@@ -31,11 +109,10 @@ static int strncmp(const char *a, const char *b, size_t n)
         a++;
         b++;
     }
-    if (n == (size_t)-1) return 0;
     return (unsigned char)*a - (unsigned char)*b;
 }
 
-static void putc(char ch, size_t *cx, size_t *cy)
+static void vga_putc(char ch, size_t *cx, size_t *cy)
 {
     if (ch == '\n')
     {
@@ -59,7 +136,58 @@ static void print(const char *s, size_t *cx, size_t *cy)
 {
     while (*s)
     {
-        putc(*s++, cx, cy);
+        vga_putc(*s++, cx, cy);
+    }
+}
+
+static void cmd_vm_stat(size_t *cx, size_t *cy)
+{
+    size_t free_pages = 0;
+    size_t total_pages = sizeof(pmm_bitmap) * 8;
+    for (size_t i = 0; i < total_pages; i++)
+    {
+        if (!(pmm_bitmap[i / 8] & (1U << (i % 8))))
+            free_pages++;
+    }
+
+    print("Mach Virtual Memory Statistics: (page size of 4096 bytes)\n", cx, cy);
+    print("Pages free:                              ", cx, cy);
+    print_dec((uint32_t)free_pages, cx, cy);
+    print(".\n", cx, cy);
+    print("Pages active:                             0.\n", cx, cy);
+    print("Pages inactive:                           0.\n", cx, cy);
+    print("Pages speculative:                        0.\n", cx, cy);
+    print("Pages throttled:                           0.\n", cx, cy);
+    print("Pages wired down:                          0.\n", cx, cy);
+    print("Pages purgeable:                           0.\n", cx, cy);
+    print("\"Translation faults\":                     0.\n", cx, cy);
+    print("Pages copy-on-write:                       0.\n", cx, cy);
+    print("Pages zero filled:                         0.\n", cx, cy);
+    print("Pages reactivated:                         0.\n", cx, cy);
+    print("Pages purged:                              0.\n", cx, cy);
+    print("File-backed pages:                         0.\n", cx, cy);
+    print("Anonymous pages:                           0.\n", cx, cy);
+    print("Pages stored in compressor:               0.\n", cx, cy);
+    print("Pages occupied by compressor:             0.\n", cx, cy);
+    print("Decompressions:                            0.\n", cx, cy);
+    print("Compressions:                             0.\n", cx, cy);
+    print("Pageins:                                  0.\n", cx, cy);
+    print("Pageouts:                                 0.\n", cx, cy);
+    print("Swapins:                                  0.\n", cx, cy);
+    print("Swapouts:                                 0.\n", cx, cy);
+}
+
+static void cmd_memtest(size_t *cx, size_t *cy)
+{
+    uintptr_t p = pmm_alloc_page();
+    if (p)
+    {
+        print("alloc ok, free now\n", cx, cy);
+        pmm_free_page(p);
+    }
+    else
+    {
+        print("alloc failed\n", cx, cy);
     }
 }
 
@@ -68,7 +196,6 @@ static void run_cmd(const char *cmdline, size_t *cx, size_t *cy)
     const char *p = cmdline;
     const char *arg = NULL;
 
-    // 跳过命令，找到第一个参数
     while (*p && *p != ' ')
         p++;
     while (*p == ' ')
@@ -105,7 +232,15 @@ static void run_cmd(const char *cmdline, size_t *cx, size_t *cy)
     }
     else if (strcmp(cmdline, "help") == 0)
     {
-        print("built-in: uname, help\n", cx, cy);
+        print("built-in: uname, help, vm_stat, memtest\n", cx, cy);
+    }
+    else if (strcmp(cmdline, "vm_stat") == 0)
+    {
+        cmd_vm_stat(cx, cy);
+    }
+    else if (strcmp(cmdline, "memtest") == 0)
+    {
+        cmd_memtest(cx, cy);
     }
     else
     {
@@ -115,6 +250,8 @@ static void run_cmd(const char *cmdline, size_t *cx, size_t *cy)
 
 void kmain(void)
 {
+    pmm_init();
+
     size_t cursor_x = 0;
     size_t cursor_y = 0;
     char buf[BUF_LEN] = {0};
@@ -146,7 +283,7 @@ void kmain(void)
         }
         if (c == 0x0D)
         {
-            putc('\n', &cursor_x, &cursor_y);
+            vga_putc('\n', &cursor_x, &cursor_y);
             buf[buf_idx] = 0;
             run_cmd(buf, &cursor_x, &cursor_y);
             buf_idx = 0;
@@ -170,7 +307,7 @@ void kmain(void)
         if (c >= 0x20 && c <= 0x7E && buf_idx < BUF_LEN - 1)
         {
             buf[buf_idx++] = c;
-            putc(c, &cursor_x, &cursor_y);
+            vga_putc(c, &cursor_x, &cursor_y);
             pos = (uint16_t)(cursor_y * WIDTH + cursor_x);
             set_cursor(pos);
         }
