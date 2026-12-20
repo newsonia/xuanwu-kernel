@@ -19,6 +19,7 @@ extern void set_cursor(uint16_t pos);
 
 static uint8_t pmm_bitmap[PMM_MAX_PHYS / PAGE_SIZE / 8];
 
+static void scroll(size_t *cx, size_t *cy);
 static void vga_putc(char ch, size_t *cx, size_t *cy);
 static void print(const char *s, size_t *cx, size_t *cy);
 static void print_dec(uint32_t val, size_t *cx, size_t *cy);
@@ -112,6 +113,23 @@ static int strncmp(const char *a, const char *b, size_t n)
     return (unsigned char)*a - (unsigned char)*b;
 }
 
+static void scroll(size_t *cx, size_t *cy)
+{
+    for (size_t y = 0; y < HEIGHT - 1; y++)
+    {
+        for (size_t x = 0; x < WIDTH; x++)
+        {
+            VGA[y * WIDTH + x] = VGA[(y + 1) * WIDTH + x];
+        }
+    }
+    for (size_t x = 0; x < WIDTH; x++)
+    {
+        VGA[(HEIGHT - 1) * WIDTH + x] = ((uint16_t)VGA_COLOR_YELLOW << 8) | ' ';
+    }
+    *cy = HEIGHT - 1;
+    *cx = 0;
+}
+
 static void vga_putc(char ch, size_t *cx, size_t *cy)
 {
     if (ch == '\n')
@@ -119,16 +137,24 @@ static void vga_putc(char ch, size_t *cx, size_t *cy)
         *cx = 0;
         (*cy)++;
         if (*cy >= HEIGHT)
-            *cy = 0;
+        {
+            scroll(cx, cy);
+        }
         return;
     }
+
     size_t pos = (*cy) * WIDTH + (*cx);
     VGA[pos] = ((uint16_t)VGA_COLOR_YELLOW << 8) | ch;
     (*cx)++;
+
     if (*cx >= WIDTH)
     {
         *cx = 0;
         (*cy)++;
+        if (*cy >= HEIGHT)
+        {
+            scroll(cx, cy);
+        }
     }
 }
 
@@ -150,7 +176,7 @@ static void cmd_vm_stat(size_t *cx, size_t *cy)
             free_pages++;
     }
 
-    print("Mach Virtual Memory Statistics: (page size of 4096 bytes)\n", cx, cy);
+    print("XuanWu Virtual Memory Statistics: (page size of 4096 bytes)\n", cx, cy);
     print("Pages free:                              ", cx, cy);
     print_dec((uint32_t)free_pages, cx, cy);
     print(".\n", cx, cy);
@@ -232,7 +258,11 @@ static void run_cmd(const char *cmdline, size_t *cx, size_t *cy)
     }
     else if (strcmp(cmdline, "help") == 0)
     {
-        print("built-in: uname, help, vm_stat, memtest\n", cx, cy);
+        print("Built-in commands:\n", cx, cy);
+        print("  uname    Print system information\n", cx, cy);
+        print("  help     Show this help message\n", cx, cy);
+        print("  vm_stat  Show virtual memory statistics\n", cx, cy);
+        print("  memtest  Test physical memory allocator\n", cx, cy);
     }
     else if (strcmp(cmdline, "vm_stat") == 0)
     {
