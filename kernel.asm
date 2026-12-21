@@ -7,17 +7,16 @@
 ; 2. 端口键盘驱动，支持大小写、退格、回车、ESC、空格
 ; 3. VGA文本渲染、光标位置管理
 ; 4. 输入缓冲区 + 字符串比对str_cmp
-; 5. Shell命令解析：ver（版本）、help（帮助列表）
-; 已知局限：终端排版不标准、无报错提示、无扩展命令
+; 5. 导出 inb/outb/outw、kb_poll、getkey 给 C 内核使用
 ; 开源协议：MIT，允许Fork修改，优质PR可合并主分支
 ; ==============================================
 bits 32
-extern kmain         ; 新增：告诉汇编 kmain 在C目标文件里
-global kernel_start   ; 必须是这一行！！
+extern kmain
+global kernel_start
+
 kernel_start:
     ; 栈由引导程序预先初始化在 ESP=0x200000
-    ; 无需重新加载DS/ES段寄存器，引导程序已配置平面模型段选择子0x10
-
+    ; 引导程序已配置平面模型段选择子 0x10
     ; ============ 清空开机残留键盘缓冲区 ============
 flush_kb:
     in al, 0x64
@@ -26,10 +25,19 @@ flush_kb:
     in al, 0x60
     jmp flush_kb
 kb_end:
-    ; =========【切换开关】=========
-    and esp, 0xFFFFFFF0    ; ✅ 强制16字节栈对齐，GCC硬性要求
-    ; =========【切换开关】取消注释下面一行，就进入C代码；注释就继续跑原来汇编Shell=========
+    ; 强制 16 字节栈对齐，GCC 要求
+    and esp, 0xFFFFFFF0
+
+    ; 主逻辑交给 C 语言 kmain
     call kmain
+
+    ; 如果 kmain 返回，直接停机，不再进入汇编自带 shell
+    jmp kernel_halt
+
+
+; ------------------- 下面是原来的汇编 shell 代码（保留，备用） -------------------
+; 你想切回汇编 shell 调试时：把上面 call kmain 改成 call kernel_main 即可
+kernel_main:
     ; ============ 1 second startup delay (PIT timer port-based) ============
     mov ecx, 10000000
 delay_loop:
@@ -64,7 +72,7 @@ delay_loop:
     call set_cursor
 
 ;==================== Main Input Loop ====================
-kernel_main:
+kernel_main_loop:
     call getkey_internal
 
     ; Prioritize special control key handling
@@ -77,9 +85,9 @@ kernel_main:
 
     ; Filter out non-printable ASCII control characters
     cmp al, 0x20
-    jb kernel_main
+    jb kernel_main_loop
     cmp al, 0x7E
-    ja kernel_main
+    ja kernel_main_loop
 
     ; Single line max width limit: 80 columns
     mov bl, byte [col]
@@ -99,7 +107,7 @@ skip_buf_write:
 
     call putc
     call set_cursor
-    jmp kernel_main
+    jmp kernel_main_loop
 
 ;==================== New Line Routine (Reset input buffer & column) ====================
 enter_line:
@@ -114,19 +122,19 @@ enter_line:
     mov esi, prompt
     call print_str
     call set_cursor
-    jmp kernel_main
+    jmp kernel_main_loop
 
 ;==================== Backspace Routine (Sync buffer pointer & VGA erase) ====================
 backspace:
     cmp byte [col], 2
-    jle kernel_main
+    jle kernel_main_loop
 
     dec byte [col]
     dec byte [buf_ptr]
     sub edi, 2
     mov word [0xB8000 + edi], 0x0020
     call set_cursor
-    jmp kernel_main
+    jmp kernel_main_loop
 
 ;==================== ESC Full Screen Clear & Redraw Header ====================
 do_clear:
@@ -146,7 +154,7 @@ do_clear:
     mov byte [col], 2
     mov edi, 164
     call set_cursor
-    jmp kernel_main
+    jmp kernel_main_loop
 
 ;==================== Helper: Read valid ASCII char from keyboard port ====================
 getkey_internal:
@@ -277,7 +285,7 @@ set_cursor:
     push dx
     push ax
 
-    mov eax, [ebp+8]   ; 16bit 位置，放在 ax
+    mov eax, [ebp+8]
     mov dx, 0x3D4
     mov al, 0x0E
     out dx, al
@@ -362,7 +370,7 @@ parse_command:
 
     ; 无匹配命令，正常换行出$
     call enter_line
-    jmp kernel_main
+    jmp kernel_main_loop
 
 show_version:
     ; 手动换行，仅row+1、col置0，不打印$
@@ -379,7 +387,7 @@ show_version:
 
     call enter_line
     call set_cursor
-    jmp kernel_main
+    jmp kernel_main_loop
 
 show_help:
     ; 手动换行，仅row+1、col置0，不打印$
@@ -397,7 +405,7 @@ show_help:
     ; 统一复用enter_line做换行、清缓冲区、输出$提示符
     call enter_line
     call set_cursor
-    jmp kernel_main
+    jmp kernel_main_loop
 
 ; 可读写全局变量（BIN平铺）
 row         db 1         ; 当前光标行号
@@ -406,8 +414,8 @@ buf_ptr     db 0         ; 输入缓冲区字符计数
 shift_down  db 0         ; Shift按键按下状态标记
 
 ; 只读基础字符串
-msg_kernel  db 'XuanWu Kernel 0.0.16 ', 0   ; 内核开机提示文本
-prompt      db '$ ', 0                      ; 命令行提示符
+msg_kernel  db 'XuanWu Kernel 0.0.16 ', 0
+prompt      db '$ ', 0
 cmd_ver     db 'ver', 0
 cmd_help    db 'help', 0
 ver_out     db 'XuanWu Kernel v0.0.16', 0
@@ -433,16 +441,10 @@ db 0,'A','S','D','F','G','H','J','K','L',':','"','~',0
 db '|','Z','X','C','V','B','N','M','<','>','?',0
 times 128 db 0
 
-; 停机保护
-kernel_halt:
-jmp kernel_halt
-
-; 未初始化缓冲区，放在文件最后
-input_buf times 64 db 0
-
 ;===== 导出接口，给C调用 =====
 global outb
 global inb
+global outw
 global getkey
 global kb_poll
 global clear_screen
@@ -463,6 +465,15 @@ inb:
     mov ebp,esp
     mov dx,[ebp+8]
     in al,dx
+    pop ebp
+    ret
+
+outw:
+    push ebp
+    mov ebp, esp
+    mov dx, [ebp + 8]
+    mov ax, [ebp + 12]
+    out dx, ax
     pop ebp
     ret
 
@@ -563,3 +574,10 @@ kb_poll_exit:
     pop ebx
     pop ebp
     ret
+
+; 停机保护
+kernel_halt:
+jmp kernel_halt
+
+; 未初始化缓冲区，放在文件最后
+input_buf times 64 db 0

@@ -3,6 +3,7 @@
 
 extern void outb(uint16_t port, uint8_t val);
 extern uint8_t inb(uint16_t port);
+extern void outw(uint16_t port, uint16_t val);
 extern uint8_t kb_poll(void);
 extern void clear_screen(void);
 extern void set_cursor_shape(uint8_t top, uint8_t bottom);
@@ -23,6 +24,7 @@ static void scroll(size_t *cx, size_t *cy);
 static void vga_putc(char ch, size_t *cx, size_t *cy);
 static void print(const char *s, size_t *cx, size_t *cy);
 static void print_dec(uint32_t val, size_t *cx, size_t *cy);
+static void print_hex8(uint8_t v, size_t *cx, size_t *cy);
 
 static void pmm_mark_used(uintptr_t phys)
 {
@@ -93,6 +95,13 @@ static void print_dec(uint32_t val, size_t *cx, size_t *cy)
     }
 }
 
+static void print_hex8(uint8_t v, size_t *cx, size_t *cy)
+{
+    const char *hex = "0123456789ABCDEF";
+    vga_putc(hex[v >> 4], cx, cy);
+    vga_putc(hex[v & 0x0F], cx, cy);
+}
+
 static int strcmp(const char *a, const char *b)
 {
     while (*a && *b && *a == *b)
@@ -103,14 +112,15 @@ static int strcmp(const char *a, const char *b)
     return (unsigned char)*a - (unsigned char)*b;
 }
 
-static int strncmp(const char *a, const char *b, size_t n)
+static int atoi_d(const char *s, uint32_t *out)
 {
-    while (n-- > 0 && *a && *b && *a == *b)
+    *out = 0;
+    while (*s >= '0' && *s <= '9')
     {
-        a++;
-        b++;
+        *out = *out * 10 + (*s - '0');
+        s++;
     }
-    return (unsigned char)*a - (unsigned char)*b;
+    return *s == '\0';
 }
 
 static void scroll(size_t *cx, size_t *cy)
@@ -124,7 +134,7 @@ static void scroll(size_t *cx, size_t *cy)
     }
     for (size_t x = 0; x < WIDTH; x++)
     {
-        VGA[(HEIGHT - 1) * WIDTH + x] = ((uint16_t)VGA_COLOR_YELLOW << 8) | ' ';
+        VGA[(HEIGHT - 1) * WIDTH + x] = (VGA_COLOR_YELLOW << 8) | ' ';
     }
     *cy = HEIGHT - 1;
     *cx = 0;
@@ -142,11 +152,16 @@ static void vga_putc(char ch, size_t *cx, size_t *cy)
         }
         return;
     }
+    if (ch == '\b')
+    {
+        if (*cx > 0)
+            (*cx)--;
+        return;
+    }
 
     size_t pos = (*cy) * WIDTH + (*cx);
-    VGA[pos] = ((uint16_t)VGA_COLOR_YELLOW << 8) | ch;
+    VGA[pos] = (VGA_COLOR_YELLOW << 8) | (uint8_t)ch;
     (*cx)++;
-
     if (*cx >= WIDTH)
     {
         *cx = 0;
@@ -166,6 +181,172 @@ static void print(const char *s, size_t *cx, size_t *cy)
     }
 }
 
+#define IDE_DATA        0x1F0
+#define IDE_FEATURES    0x1F1
+#define IDE_SECCOUNT    0x1F2
+#define IDE_LBA0        0x1F3
+#define IDE_LBA1        0x1F4
+#define IDE_LBA2        0x1F5
+#define IDE_LBA3        0x1F6
+#define IDE_CMD         0x1F7
+#define IDE_STATUS      0x1F7
+
+#define ATA_BSY     0x80
+#define ATA_DRDY    0x40
+#define ATA_DRQ     0x08
+#define ATA_ERR     0x01
+#define IDE_TIMEOUT  30000000
+
+static void io_delay(void)
+{
+    inb(0x80);
+}
+
+// 等待不忙
+static int ide_wait_not_busy(size_t *cx, size_t *cy)
+{
+    for (uint32_t t = 0; t < IDE_TIMEOUT; t++)
+    {
+        uint8_t st = inb(IDE_STATUS);
+        if (st & ATA_ERR)
+        {
+            print("IDE ERR during wait_not_busy\n", cx, cy);
+            return -1;
+        }
+        if (!(st & ATA_BSY))
+            return 0;
+        io_delay();
+    }
+    print("IDE timeout: BSY never cleared\n", cx, cy);
+    return -1;
+}
+
+// 等待设备就绪（发命令前必须等）
+static int ide_wait_ready(size_t *cx, size_t *cy)
+{
+    for (uint32_t t = 0; t < IDE_TIMEOUT; t++)
+    {
+        uint8_t st = inb(IDE_STATUS);
+        if (st & ATA_ERR)
+        {
+            print("IDE ERR during wait_ready\n", cx, cy);
+            return -1;
+        }
+        if (!(st & ATA_BSY) && (st & ATA_DRDY))
+            return 0;
+        io_delay();
+    }
+    print("IDE timeout: DRDY never set\n", cx, cy);
+    return -1;
+}
+
+static int ide_read_sector(uint32_t lba, uint8_t *buf, size_t *cx, size_t *cy)
+{
+    if (ide_wait_ready(cx, cy) != 0)
+        return -1;
+
+    outb(IDE_FEATURES, 0);
+    outb(IDE_SECCOUNT, 1);
+    outb(IDE_LBA0, lba & 0xFF);
+    outb(IDE_LBA1, (lba >> 8) & 0xFF);
+    outb(IDE_LBA2, (lba >> 16) & 0xFF);
+    outb(IDE_LBA3, 0xE0 | ((lba >> 24) & 0x0F));
+
+    print("send READ command\n", cx, cy);
+    outb(IDE_CMD, 0x20);
+    io_delay();
+
+    for (uint32_t t = 0; t < IDE_TIMEOUT; t++)
+    {
+        uint8_t st = inb(IDE_STATUS);
+        if (st & ATA_ERR)
+        {
+            print("IDE read error bit set\n", cx, cy);
+            return -1;
+        }
+        if (!(st & ATA_BSY) && (st & ATA_DRQ))
+        {
+            print("DRQ ready, start read data\n", cx, cy);
+            for (int i = 0; i < 256; i++)
+            {
+                uint8_t lo = inb(IDE_DATA);
+                uint8_t hi = inb(IDE_DATA);
+                buf[i * 2 + 0] = lo;
+                buf[i * 2 + 1] = hi;
+            }
+            return 0;
+        }
+        io_delay();
+    }
+    print("IDE read timeout waiting DRQ\n", cx, cy);
+    return -1;
+}
+
+static int ide_write_sector(uint32_t lba, const uint8_t *buf, size_t *cx, size_t *cy)
+{
+    // 发命令前等待设备就绪（比只等BSY更严格，避免命令被静默丢弃）
+    if (ide_wait_not_busy(cx, cy) != 0)
+        return -1;
+
+    outb(IDE_FEATURES, 0);
+    outb(IDE_SECCOUNT, 1);
+    outb(IDE_LBA0, lba & 0xFF);
+    outb(IDE_LBA1, (lba >> 8) & 0xFF);
+    outb(IDE_LBA2, (lba >> 16) & 0xFF);
+    outb(IDE_LBA3, 0xE0 | ((lba >> 24) & 0x0F));
+    outb(IDE_CMD, 0x30);
+    io_delay();
+
+    // 等待DRQ，设备准备好接收数据
+    for (uint32_t t = 0; t < IDE_TIMEOUT; t++)
+    {
+        uint8_t st = inb(IDE_STATUS);
+        if (st & ATA_ERR)
+        {
+            print("IDE write: ERR bit set, status=", cx, cy);
+            print_hex8(st, cx, cy);
+            print("\n", cx, cy);
+            return -1;
+        }
+        if (!(st & ATA_BSY) && (st & ATA_DRQ))
+        {
+            print("write DRQ ready, sending data...\n", cx, cy);
+            // 改用16位端口一次输出一个字，和ATA规范完全对齐
+            for (int i = 0; i < 256; i++)
+            {
+                uint16_t word = buf[i * 2] | ((uint16_t)buf[i * 2 + 1] << 8);
+                outw(IDE_DATA, word);
+            }
+            break;
+        }
+        io_delay();
+    }
+
+    // 等待设备完成写入
+    if (ide_wait_not_busy(cx, cy) != 0)
+    {
+        print("write: final wait busy failed\n", cx, cy);
+        return -1;
+    }
+
+    // 强制刷写缓存，确保数据落到镜像文件
+    outb(IDE_CMD, 0xE7);
+    if (ide_wait_not_busy(cx, cy) != 0)
+    {
+        print("write: flush cache failed\n", cx, cy);
+        return -1;
+    }
+
+    uint8_t st = inb(IDE_STATUS);
+    if (st & ATA_ERR)
+    {
+        print("write: post write error\n", cx, cy);
+        return -1;
+    }
+    print("write complete\n", cx, cy);
+    return 0;
+}
+
 static void cmd_vm_stat(size_t *cx, size_t *cy)
 {
     size_t free_pages = 0;
@@ -173,40 +354,20 @@ static void cmd_vm_stat(size_t *cx, size_t *cy)
     for (size_t i = 0; i < total_pages; i++)
     {
         if (!(pmm_bitmap[i / 8] & (1U << (i % 8))))
+        {
             free_pages++;
+        }
     }
-
-    print("XuanWu Virtual Memory Statistics: (page size of 4096 bytes)\n", cx, cy);
-    print("Pages free:                              ", cx, cy);
+    print("XuanWu Virtual Memory Statistics:\n", cx, cy);
+    print("Pages free: ", cx, cy);
     print_dec((uint32_t)free_pages, cx, cy);
-    print(".\n", cx, cy);
-    print("Pages active:                             0.\n", cx, cy);
-    print("Pages inactive:                           0.\n", cx, cy);
-    print("Pages speculative:                        0.\n", cx, cy);
-    print("Pages throttled:                           0.\n", cx, cy);
-    print("Pages wired down:                          0.\n", cx, cy);
-    print("Pages purgeable:                           0.\n", cx, cy);
-    print("\"Translation faults\":                     0.\n", cx, cy);
-    print("Pages copy-on-write:                       0.\n", cx, cy);
-    print("Pages zero filled:                         0.\n", cx, cy);
-    print("Pages reactivated:                         0.\n", cx, cy);
-    print("Pages purged:                              0.\n", cx, cy);
-    print("File-backed pages:                         0.\n", cx, cy);
-    print("Anonymous pages:                           0.\n", cx, cy);
-    print("Pages stored in compressor:               0.\n", cx, cy);
-    print("Pages occupied by compressor:             0.\n", cx, cy);
-    print("Decompressions:                            0.\n", cx, cy);
-    print("Compressions:                             0.\n", cx, cy);
-    print("Pageins:                                  0.\n", cx, cy);
-    print("Pageouts:                                 0.\n", cx, cy);
-    print("Swapins:                                  0.\n", cx, cy);
-    print("Swapouts:                                 0.\n", cx, cy);
+    print("\n", cx, cy);
 }
 
 static void cmd_memtest(size_t *cx, size_t *cy)
 {
     uintptr_t p = pmm_alloc_page();
-    if (p)
+    if (p != 0)
     {
         print("alloc ok, free now\n", cx, cy);
         pmm_free_page(p);
@@ -217,19 +378,75 @@ static void cmd_memtest(size_t *cx, size_t *cy)
     }
 }
 
+static void cmd_diskread(const char *arg, size_t *cx, size_t *cy)
+{
+    uint32_t lba;
+    if (!atoi_d(arg, &lba))
+    {
+        print("diskread: need sector number\n", cx, cy);
+        return;
+    }
+    uint8_t buf[512];
+    print("diskread start lba=", cx, cy);
+    print_dec(lba, cx, cy);
+    print("\n", cx, cy);
+    if (ide_read_sector(lba, buf, cx, cy) != 0)
+    {
+        print("diskread: IDE failed\n", cx, cy);
+        return;
+    }
+    print("sector ", cx, cy);
+    print_dec(lba, cx, cy);
+    print(" (first 16 bytes):\n", cx, cy);
+
+    for (int i = 0; i < 16; i++)
+    {
+        print_hex8(buf[i], cx, cy);
+        vga_putc(' ', cx, cy);
+    }
+    print("\n... truncated\n", cx, cy);
+}
+
+static void cmd_diskwrite(const char *arg, size_t *cx, size_t *cy)
+{
+    uint32_t lba;
+    if (!atoi_d(arg, &lba))
+    {
+        print("diskwrite: need sector number\n", cx, cy);
+        return;
+    }
+    uint8_t buf[512] = {0};
+    for (int i = 0; i < 512; i++)
+        buf[i] = (uint8_t)('A' + (i % 26));
+    if (ide_write_sector(lba, buf, cx, cy) != 0)
+    {
+        print("diskwrite: IDE error\n", cx, cy);
+        return;
+    }
+    print("wrote test pattern to sector ", cx, cy);
+    print_dec(lba, cx, cy);
+    print("\n", cx, cy);
+}
+
 static void run_cmd(const char *cmdline, size_t *cx, size_t *cy)
 {
-    const char *p = cmdline;
+    const char *cmd = cmdline;
     const char *arg = NULL;
+    const char *p = cmdline;
 
     while (*p && *p != ' ')
         p++;
-    while (*p == ' ')
+    if (*p == ' ')
+    {
+        *((char *)p) = '\0';
         p++;
-    if (*p != '\0')
-        arg = p;
+        while (*p == ' ')
+            p++;
+        if (*p != '\0')
+            arg = p;
+    }
 
-    if (strncmp(cmdline, "uname", 5) == 0 && (cmdline[5] == ' ' || cmdline[5] == '\0'))
+    if (strcmp(cmd, "uname") == 0)
     {
         if (arg == NULL)
         {
@@ -256,21 +473,41 @@ static void run_cmd(const char *cmdline, size_t *cx, size_t *cy)
             print("uname: invalid option\n", cx, cy);
         }
     }
-    else if (strcmp(cmdline, "help") == 0)
+    else if (strcmp(cmd, "help") == 0)
     {
         print("Built-in commands:\n", cx, cy);
         print("  uname    Print system information\n", cx, cy);
         print("  help     Show this help message\n", cx, cy);
         print("  vm_stat  Show virtual memory statistics\n", cx, cy);
         print("  memtest  Test physical memory allocator\n", cx, cy);
+        print("  diskread N  Read IDE sector N\n", cx, cy);
+        print("  diskwrite N Write test pattern to sector N\n", cx, cy);
     }
-    else if (strcmp(cmdline, "vm_stat") == 0)
+    else if (strcmp(cmd, "vm_stat") == 0)
     {
         cmd_vm_stat(cx, cy);
     }
-    else if (strcmp(cmdline, "memtest") == 0)
+    else if (strcmp(cmd, "memtest") == 0)
     {
         cmd_memtest(cx, cy);
+    }
+    else if (strcmp(cmd, "diskread") == 0)
+    {
+        if (arg == NULL)
+        {
+            print("diskread: missing sector number\n", cx, cy);
+            return;
+        }
+        cmd_diskread(arg, cx, cy);
+    }
+    else if (strcmp(cmd, "diskwrite") == 0)
+    {
+        if (arg == NULL)
+        {
+            print("diskwrite: missing sector number\n", cx, cy);
+            return;
+        }
+        cmd_diskwrite(arg, cx, cy);
     }
     else
     {
@@ -289,7 +526,7 @@ void kmain(void)
 
     clear_screen();
     set_cursor_shape(6, 7);
-    print("Last login: Tue Dec  8 03:49:05 on ttys000\n", &cursor_x, &cursor_y);
+    print("XuanWu booted.\n", &cursor_x, &cursor_y);
     print("XuanWu ~ % ", &cursor_x, &cursor_y);
 
     uint16_t pos = (uint16_t)(cursor_y * WIDTH + cursor_x);
@@ -298,48 +535,38 @@ void kmain(void)
     for (;;)
     {
         uint8_t c = kb_poll();
-        if (c == 0) continue;
-
-        if (c == 0x1B)
-        {
-            clear_screen();
-            cursor_x = 0;
-            cursor_y = 0;
-            buf_idx = 0;
-            print("XuanWu ~ % ", &cursor_x, &cursor_y);
-            pos = (uint16_t)(cursor_y * WIDTH + cursor_x);
-            set_cursor(pos);
+        if (c == 0)
             continue;
-        }
+
         if (c == 0x0D)
         {
             vga_putc('\n', &cursor_x, &cursor_y);
-            buf[buf_idx] = 0;
+            buf[buf_idx] = '\0';
             run_cmd(buf, &cursor_x, &cursor_y);
             buf_idx = 0;
             print("XuanWu ~ % ", &cursor_x, &cursor_y);
             pos = (uint16_t)(cursor_y * WIDTH + cursor_x);
             set_cursor(pos);
-            continue;
         }
-        if (c == 0x08)
+        else if (c == 0x08)
         {
-            if (buf_idx > 0 && cursor_x > 0)
+            if (buf_idx > 0)
             {
                 buf_idx--;
                 cursor_x--;
+                size_t back_pos = cursor_y * WIDTH + cursor_x;
+                VGA[back_pos] = (VGA_COLOR_YELLOW << 8) | ' ';
                 pos = (uint16_t)(cursor_y * WIDTH + cursor_x);
-                VGA[pos] = ((uint16_t)VGA_COLOR_YELLOW << 8) | ' ';
                 set_cursor(pos);
             }
-            continue;
         }
-        if (c >= 0x20 && c <= 0x7E && buf_idx < BUF_LEN - 1)
+        else if (buf_idx < BUF_LEN - 1)
         {
-            buf[buf_idx++] = c;
-            vga_putc(c, &cursor_x, &cursor_y);
-            pos = (uint16_t)(cursor_y * WIDTH + cursor_x);
-            set_cursor(pos);
+            buf[buf_idx++] = (char)c;
+            vga_putc((char)c, &cursor_x, &cursor_y);
         }
+
+        pos = (uint16_t)(cursor_y * WIDTH + cursor_x);
+        set_cursor(pos);
     }
 }
