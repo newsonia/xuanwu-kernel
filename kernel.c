@@ -4,6 +4,7 @@
 extern void outb(uint16_t port, uint8_t val);
 extern uint8_t inb(uint16_t port);
 extern void outw(uint16_t port, uint16_t val);
+extern uint16_t inw(uint16_t port);
 extern uint8_t kb_poll(void);
 extern void clear_screen(void);
 extern void set_cursor_shape(uint8_t top, uint8_t bottom);
@@ -195,14 +196,15 @@ static void print(const char *s, size_t *cx, size_t *cy)
 #define ATA_DRDY    0x40
 #define ATA_DRQ     0x08
 #define ATA_ERR     0x01
-#define IDE_TIMEOUT  30000000
+#define IDE_TIMEOUT  500000
+
+#define FAT_START_LBA 2048
 
 static void io_delay(void)
 {
     inb(0x80);
 }
 
-// 等待不忙
 static int ide_wait_not_busy(size_t *cx, size_t *cy)
 {
     for (uint32_t t = 0; t < IDE_TIMEOUT; t++)
@@ -221,28 +223,9 @@ static int ide_wait_not_busy(size_t *cx, size_t *cy)
     return -1;
 }
 
-// 等待设备就绪（发命令前必须等）
-static int ide_wait_ready(size_t *cx, size_t *cy)
-{
-    for (uint32_t t = 0; t < IDE_TIMEOUT; t++)
-    {
-        uint8_t st = inb(IDE_STATUS);
-        if (st & ATA_ERR)
-        {
-            print("IDE ERR during wait_ready\n", cx, cy);
-            return -1;
-        }
-        if (!(st & ATA_BSY) && (st & ATA_DRDY))
-            return 0;
-        io_delay();
-    }
-    print("IDE timeout: DRDY never set\n", cx, cy);
-    return -1;
-}
-
 static int ide_read_sector(uint32_t lba, uint8_t *buf, size_t *cx, size_t *cy)
 {
-    if (ide_wait_ready(cx, cy) != 0)
+    if (ide_wait_not_busy(cx, cy) != 0)
         return -1;
 
     outb(IDE_FEATURES, 0);
@@ -252,7 +235,6 @@ static int ide_read_sector(uint32_t lba, uint8_t *buf, size_t *cx, size_t *cy)
     outb(IDE_LBA2, (lba >> 16) & 0xFF);
     outb(IDE_LBA3, 0xE0 | ((lba >> 24) & 0x0F));
 
-    print("send READ command\n", cx, cy);
     outb(IDE_CMD, 0x20);
     io_delay();
 
@@ -266,13 +248,11 @@ static int ide_read_sector(uint32_t lba, uint8_t *buf, size_t *cx, size_t *cy)
         }
         if (!(st & ATA_BSY) && (st & ATA_DRQ))
         {
-            print("DRQ ready, start read data\n", cx, cy);
             for (int i = 0; i < 256; i++)
             {
-                uint8_t lo = inb(IDE_DATA);
-                uint8_t hi = inb(IDE_DATA);
-                buf[i * 2 + 0] = lo;
-                buf[i * 2 + 1] = hi;
+                uint16_t w = inw(IDE_DATA);
+                buf[i * 2 + 0] = (uint8_t)(w & 0xFF);
+                buf[i * 2 + 1] = (uint8_t)(w >> 8);
             }
             return 0;
         }
@@ -284,7 +264,6 @@ static int ide_read_sector(uint32_t lba, uint8_t *buf, size_t *cx, size_t *cy)
 
 static int ide_write_sector(uint32_t lba, const uint8_t *buf, size_t *cx, size_t *cy)
 {
-    // 发命令前等待设备就绪（比只等BSY更严格，避免命令被静默丢弃）
     if (ide_wait_not_busy(cx, cy) != 0)
         return -1;
 
@@ -297,7 +276,6 @@ static int ide_write_sector(uint32_t lba, const uint8_t *buf, size_t *cx, size_t
     outb(IDE_CMD, 0x30);
     io_delay();
 
-    // 等待DRQ，设备准备好接收数据
     for (uint32_t t = 0; t < IDE_TIMEOUT; t++)
     {
         uint8_t st = inb(IDE_STATUS);
@@ -310,8 +288,6 @@ static int ide_write_sector(uint32_t lba, const uint8_t *buf, size_t *cx, size_t
         }
         if (!(st & ATA_BSY) && (st & ATA_DRQ))
         {
-            print("write DRQ ready, sending data...\n", cx, cy);
-            // 改用16位端口一次输出一个字，和ATA规范完全对齐
             for (int i = 0; i < 256; i++)
             {
                 uint16_t word = buf[i * 2] | ((uint16_t)buf[i * 2 + 1] << 8);
@@ -322,19 +298,16 @@ static int ide_write_sector(uint32_t lba, const uint8_t *buf, size_t *cx, size_t
         io_delay();
     }
 
-    // 等待设备完成写入
     if (ide_wait_not_busy(cx, cy) != 0)
     {
         print("write: final wait busy failed\n", cx, cy);
         return -1;
     }
 
-    // 强制刷写缓存，确保数据落到镜像文件
     outb(IDE_CMD, 0xE7);
     if (ide_wait_not_busy(cx, cy) != 0)
     {
-        print("write: flush cache failed\n", cx, cy);
-        return -1;
+        print("write: flush cache warning, ignored\n", cx, cy);
     }
 
     uint8_t st = inb(IDE_STATUS);
@@ -343,8 +316,55 @@ static int ide_write_sector(uint32_t lba, const uint8_t *buf, size_t *cx, size_t
         print("write: post write error\n", cx, cy);
         return -1;
     }
-    print("write complete\n", cx, cy);
     return 0;
+}
+
+struct fat_bpb {
+    uint8_t  jump[3];
+    char     oem_name[8];
+    uint16_t bytes_per_sector;
+    uint8_t  sectors_per_cluster;
+    uint16_t reserved_sectors;
+    uint8_t  fat_count;
+    uint16_t root_entry_count;
+    uint16_t total_sectors_16;
+    uint8_t  media;
+    uint16_t sectors_per_fat_16;
+    uint16_t sectors_per_track;
+    uint16_t head_count;
+    uint32_t hidden_sectors;
+    uint32_t total_sectors_32;
+} __attribute__((packed));
+
+static void cmd_fatinfo(size_t *cx, size_t *cy)
+{
+    uint8_t buf[512];
+    if (ide_read_sector(FAT_START_LBA, buf, cx, cy) != 0)
+    {
+        print("fatinfo: read failed\n", cx, cy);
+        return;
+    }
+    struct fat_bpb *bpb = (struct fat_bpb *)buf;
+
+    print("FAT start LBA: ", cx, cy);
+    print_dec(FAT_START_LBA, cx, cy);
+    print("\n", cx, cy);
+
+    print("bytes/sector: ", cx, cy);
+    print_dec(bpb->bytes_per_sector, cx, cy);
+    print("\n", cx, cy);
+
+    print("sectors/cluster: ", cx, cy);
+    print_dec(bpb->sectors_per_cluster, cx, cy);
+    print("\n", cx, cy);
+
+    print("FAT count: ", cx, cy);
+    print_dec(bpb->fat_count, cx, cy);
+    print("\n", cx, cy);
+
+    print("root entries: ", cx, cy);
+    print_dec(bpb->root_entry_count, cx, cy);
+    print("\n", cx, cy);
 }
 
 static void cmd_vm_stat(size_t *cx, size_t *cy)
@@ -387,9 +407,6 @@ static void cmd_diskread(const char *arg, size_t *cx, size_t *cy)
         return;
     }
     uint8_t buf[512];
-    print("diskread start lba=", cx, cy);
-    print_dec(lba, cx, cy);
-    print("\n", cx, cy);
     if (ide_read_sector(lba, buf, cx, cy) != 0)
     {
         print("diskread: IDE failed\n", cx, cy);
@@ -480,6 +497,7 @@ static void run_cmd(const char *cmdline, size_t *cx, size_t *cy)
         print("  help     Show this help message\n", cx, cy);
         print("  vm_stat  Show virtual memory statistics\n", cx, cy);
         print("  memtest  Test physical memory allocator\n", cx, cy);
+        print("  fatinfo  Show FAT volume info (fixed LBA 2048)\n", cx, cy);
         print("  diskread N  Read IDE sector N\n", cx, cy);
         print("  diskwrite N Write test pattern to sector N\n", cx, cy);
     }
@@ -490,6 +508,10 @@ static void run_cmd(const char *cmdline, size_t *cx, size_t *cy)
     else if (strcmp(cmd, "memtest") == 0)
     {
         cmd_memtest(cx, cy);
+    }
+    else if (strcmp(cmd, "fatinfo") == 0)
+    {
+        cmd_fatinfo(cx, cy);
     }
     else if (strcmp(cmd, "diskread") == 0)
     {

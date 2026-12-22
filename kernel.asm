@@ -7,7 +7,7 @@
 ; 2. 端口键盘驱动，支持大小写、退格、回车、ESC、空格
 ; 3. VGA文本渲染、光标位置管理
 ; 4. 输入缓冲区 + 字符串比对str_cmp
-; 5. 导出 inb/outb/outw、kb_poll、getkey 给 C 内核使用
+; 5. 导出 inb/outb/outw/inw、kb_poll、getkey 给 C 内核使用
 ; 开源协议：MIT，允许Fork修改，优质PR可合并主分支
 ; ==============================================
 bits 32
@@ -445,6 +445,7 @@ times 128 db 0
 global outb
 global inb
 global outw
+global inw
 global getkey
 global kb_poll
 global clear_screen
@@ -474,6 +475,14 @@ outw:
     mov dx, [ebp + 8]
     mov ax, [ebp + 12]
     out dx, ax
+    pop ebp
+    ret
+
+inw:
+    push ebp
+    mov ebp, esp
+    mov dx, [ebp + 8]
+    in ax, dx
     pop ebp
     ret
 
