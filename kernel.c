@@ -198,7 +198,41 @@ static void print(const char *s, size_t *cx, size_t *cy)
 #define ATA_ERR     0x01
 #define IDE_TIMEOUT  500000
 
+#define MBR_LBA 0
+#define MBR_SIG 0xAA55
 #define FAT_START_LBA 2048
+
+struct mbr_part {
+    uint8_t  boot_flag;
+    uint8_t  start_chs[3];
+    uint8_t  type;
+    uint8_t  end_chs[3];
+    uint32_t lba_start;
+    uint32_t sector_count;
+} __attribute__((packed));
+
+struct mbr {
+    uint8_t bootcode[446];
+    struct mbr_part part[4];
+    uint16_t sig;
+} __attribute__((packed));
+
+struct fat_bpb {
+    uint8_t  jump[3];
+    char     oem_name[8];
+    uint16_t bytes_per_sector;
+    uint8_t  sectors_per_cluster;
+    uint16_t reserved_sectors;
+    uint8_t  fat_count;
+    uint16_t root_entry_count;
+    uint16_t total_sectors_16;
+    uint8_t  media;
+    uint16_t sectors_per_fat_16;
+    uint16_t sectors_per_track;
+    uint16_t head_count;
+    uint32_t hidden_sectors;
+    uint32_t total_sectors_32;
+} __attribute__((packed));
 
 static void io_delay(void)
 {
@@ -319,22 +353,44 @@ static int ide_write_sector(uint32_t lba, const uint8_t *buf, size_t *cx, size_t
     return 0;
 }
 
-struct fat_bpb {
-    uint8_t  jump[3];
-    char     oem_name[8];
-    uint16_t bytes_per_sector;
-    uint8_t  sectors_per_cluster;
-    uint16_t reserved_sectors;
-    uint8_t  fat_count;
-    uint16_t root_entry_count;
-    uint16_t total_sectors_16;
-    uint8_t  media;
-    uint16_t sectors_per_fat_16;
-    uint16_t sectors_per_track;
-    uint16_t head_count;
-    uint32_t hidden_sectors;
-    uint32_t total_sectors_32;
-} __attribute__((packed));
+static void cmd_partinfo(size_t *cx, size_t *cy)
+{
+    uint8_t buf[512];
+    if (ide_read_sector(MBR_LBA, buf, cx, cy) != 0)
+    {
+        print("partinfo: read MBR failed\n", cx, cy);
+        return;
+    }
+    struct mbr *mbr = (struct mbr *)buf;
+
+    if (mbr->sig != MBR_SIG)
+    {
+        print("partinfo: invalid MBR signature\n", cx, cy);
+        return;
+    }
+
+    print("MBR partition table:\n", cx, cy);
+    for (int i = 0; i < 4; i++)
+    {
+        struct mbr_part *p = &mbr->part[i];
+        if (p->type == 0)
+        {
+            print("  part ", cx, cy);
+            print_dec(i, cx, cy);
+            print(": empty\n", cx, cy);
+            continue;
+        }
+        print("  part ", cx, cy);
+        print_dec(i, cx, cy);
+        print(" type=", cx, cy);
+        print_hex8(p->type, cx, cy);
+        print(" start=", cx, cy);
+        print_dec(p->lba_start, cx, cy);
+        print(" size=", cx, cy);
+        print_dec(p->sector_count, cx, cy);
+        print("\n", cx, cy);
+    }
+}
 
 static void cmd_fatinfo(size_t *cx, size_t *cy)
 {
@@ -497,6 +553,7 @@ static void run_cmd(const char *cmdline, size_t *cx, size_t *cy)
         print("  help     Show this help message\n", cx, cy);
         print("  vm_stat  Show virtual memory statistics\n", cx, cy);
         print("  memtest  Test physical memory allocator\n", cx, cy);
+        print("  partinfo Show MBR partition table\n", cx, cy);
         print("  fatinfo  Show FAT volume info (fixed LBA 2048)\n", cx, cy);
         print("  diskread N  Read IDE sector N\n", cx, cy);
         print("  diskwrite N Write test pattern to sector N\n", cx, cy);
@@ -508,6 +565,10 @@ static void run_cmd(const char *cmdline, size_t *cx, size_t *cy)
     else if (strcmp(cmd, "memtest") == 0)
     {
         cmd_memtest(cx, cy);
+    }
+    else if (strcmp(cmd, "partinfo") == 0)
+    {
+        cmd_partinfo(cx, cy);
     }
     else if (strcmp(cmd, "fatinfo") == 0)
     {
