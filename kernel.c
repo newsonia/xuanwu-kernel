@@ -1,5 +1,6 @@
 #include <stdint.h>
 #include <stddef.h>
+#include "vga.h"
 
 extern void outb(uint16_t port, uint8_t val);
 extern uint8_t inb(uint16_t port);
@@ -10,22 +11,11 @@ extern void clear_screen(void);
 extern void set_cursor_shape(uint8_t top, uint8_t bottom);
 extern void set_cursor(uint16_t pos);
 
-#define VGA ((volatile uint16_t *)0xB8000)
-#define VGA_COLOR_YELLOW 0x0E
-#define WIDTH 80
-#define HEIGHT 25
 #define BUF_LEN 64
-
 #define PAGE_SIZE 4096
 #define PMM_MAX_PHYS 0x40000000UL
 
 static uint8_t pmm_bitmap[PMM_MAX_PHYS / PAGE_SIZE / 8];
-
-static void scroll(size_t *cx, size_t *cy);
-static void vga_putc(char ch, size_t *cx, size_t *cy);
-static void print(const char *s, size_t *cx, size_t *cy);
-static void print_dec(uint32_t val, size_t *cx, size_t *cy);
-static void print_hex8(uint8_t v, size_t *cx, size_t *cy);
 
 static void pmm_mark_used(uintptr_t phys)
 {
@@ -76,33 +66,6 @@ static void pmm_init(void)
     }
 }
 
-static void print_dec(uint32_t val, size_t *cx, size_t *cy)
-{
-    if (val == 0)
-    {
-        vga_putc('0', cx, cy);
-        return;
-    }
-    char buf[10];
-    int p = 0;
-    while (val > 0)
-    {
-        buf[p++] = '0' + (val % 10);
-        val /= 10;
-    }
-    while (p > 0)
-    {
-        vga_putc(buf[--p], cx, cy);
-    }
-}
-
-static void print_hex8(uint8_t v, size_t *cx, size_t *cy)
-{
-    const char *hex = "0123456789ABCDEF";
-    vga_putc(hex[v >> 4], cx, cy);
-    vga_putc(hex[v & 0x0F], cx, cy);
-}
-
 static int strcmp(const char *a, const char *b)
 {
     while (*a && *b && *a == *b)
@@ -122,64 +85,6 @@ static int atoi_d(const char *s, uint32_t *out)
         s++;
     }
     return *s == '\0';
-}
-
-static void scroll(size_t *cx, size_t *cy)
-{
-    for (size_t y = 0; y < HEIGHT - 1; y++)
-    {
-        for (size_t x = 0; x < WIDTH; x++)
-        {
-            VGA[y * WIDTH + x] = VGA[(y + 1) * WIDTH + x];
-        }
-    }
-    for (size_t x = 0; x < WIDTH; x++)
-    {
-        VGA[(HEIGHT - 1) * WIDTH + x] = (VGA_COLOR_YELLOW << 8) | ' ';
-    }
-    *cy = HEIGHT - 1;
-    *cx = 0;
-}
-
-static void vga_putc(char ch, size_t *cx, size_t *cy)
-{
-    if (ch == '\n')
-    {
-        *cx = 0;
-        (*cy)++;
-        if (*cy >= HEIGHT)
-        {
-            scroll(cx, cy);
-        }
-        return;
-    }
-    if (ch == '\b')
-    {
-        if (*cx > 0)
-            (*cx)--;
-        return;
-    }
-
-    size_t pos = (*cy) * WIDTH + (*cx);
-    VGA[pos] = (VGA_COLOR_YELLOW << 8) | (uint8_t)ch;
-    (*cx)++;
-    if (*cx >= WIDTH)
-    {
-        *cx = 0;
-        (*cy)++;
-        if (*cy >= HEIGHT)
-        {
-            scroll(cx, cy);
-        }
-    }
-}
-
-static void print(const char *s, size_t *cx, size_t *cy)
-{
-    while (*s)
-    {
-        vga_putc(*s++, cx, cy);
-    }
 }
 
 #define IDE_DATA        0x1F0

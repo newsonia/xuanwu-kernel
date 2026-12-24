@@ -11,8 +11,13 @@ IMG=xuanwu.img
 
 $AS -f bin boot.asm -o $BOOT_BIN
 $AS -f elf32 kernel.asm -o kernel_asm.o
+
+# 新增 vga.c 编译
 $CC -ffreestanding -m32 -g -c kernel.c -o kernel_c.o
-$LD -m elf_i386 -T kernel.ld kernel_asm.o kernel_c.o -o $KERNEL_ELF
+$CC -ffreestanding -m32 -g -c vga.c -o vga.o
+
+# 链接带上 vga.o
+$LD -m elf_i386 -T kernel.ld kernel_asm.o kernel_c.o vga.o -o $KERNEL_ELF
 objcopy -O binary $KERNEL_ELF $KERNEL_BIN
 
 rm -f $IMG
@@ -22,6 +27,7 @@ dd if=$KERNEL_BIN of=$IMG bs=512 seek=1 conv=notrunc
 
 echo "✅ 编译完成"
 echo "kernel.bin size: $(stat -c %s $KERNEL_BIN) bytes"
+
 
 
 
