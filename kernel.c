@@ -1,6 +1,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include "vga.h"
+#include "ide.h"
 
 extern void outb(uint16_t port, uint8_t val);
 extern uint8_t inb(uint16_t port);
@@ -14,6 +15,42 @@ extern void set_cursor(uint16_t pos);
 #define BUF_LEN 64
 #define PAGE_SIZE 4096
 #define PMM_MAX_PHYS 0x40000000UL
+
+#define MBR_LBA 0
+#define MBR_SIG 0xAA55
+#define FAT_START_LBA 2048
+
+struct mbr_part {
+    uint8_t  boot_flag;
+    uint8_t  start_chs[3];
+    uint8_t  type;
+    uint8_t  end_chs[3];
+    uint32_t lba_start;
+    uint32_t sector_count;
+} __attribute__((packed));
+
+struct mbr {
+    uint8_t bootcode[446];
+    struct mbr_part part[4];
+    uint16_t sig;
+} __attribute__((packed));
+
+struct fat_bpb {
+    uint8_t  jump[3];
+    char     oem_name[8];
+    uint16_t bytes_per_sector;
+    uint8_t  sectors_per_cluster;
+    uint16_t reserved_sectors;
+    uint8_t  fat_count;
+    uint16_t root_entry_count;
+    uint16_t total_sectors_16;
+    uint8_t  media;
+    uint16_t sectors_per_fat_16;
+    uint16_t sectors_per_track;
+    uint16_t head_count;
+    uint32_t hidden_sectors;
+    uint32_t total_sectors_32;
+} __attribute__((packed));
 
 static uint8_t pmm_bitmap[PMM_MAX_PHYS / PAGE_SIZE / 8];
 
@@ -87,180 +124,9 @@ static int atoi_d(const char *s, uint32_t *out)
     return *s == '\0';
 }
 
-#define IDE_DATA        0x1F0
-#define IDE_FEATURES    0x1F1
-#define IDE_SECCOUNT    0x1F2
-#define IDE_LBA0        0x1F3
-#define IDE_LBA1        0x1F4
-#define IDE_LBA2        0x1F5
-#define IDE_LBA3        0x1F6
-#define IDE_CMD         0x1F7
-#define IDE_STATUS      0x1F7
-
-#define ATA_BSY     0x80
-#define ATA_DRDY    0x40
-#define ATA_DRQ     0x08
-#define ATA_ERR     0x01
-#define IDE_TIMEOUT  500000
-
-#define MBR_LBA 0
-#define MBR_SIG 0xAA55
-#define FAT_START_LBA 2048
-
-struct mbr_part {
-    uint8_t  boot_flag;
-    uint8_t  start_chs[3];
-    uint8_t  type;
-    uint8_t  end_chs[3];
-    uint32_t lba_start;
-    uint32_t sector_count;
-} __attribute__((packed));
-
-struct mbr {
-    uint8_t bootcode[446];
-    struct mbr_part part[4];
-    uint16_t sig;
-} __attribute__((packed));
-
-struct fat_bpb {
-    uint8_t  jump[3];
-    char     oem_name[8];
-    uint16_t bytes_per_sector;
-    uint8_t  sectors_per_cluster;
-    uint16_t reserved_sectors;
-    uint8_t  fat_count;
-    uint16_t root_entry_count;
-    uint16_t total_sectors_16;
-    uint8_t  media;
-    uint16_t sectors_per_fat_16;
-    uint16_t sectors_per_track;
-    uint16_t head_count;
-    uint32_t hidden_sectors;
-    uint32_t total_sectors_32;
-} __attribute__((packed));
-
-static void io_delay(void)
-{
-    inb(0x80);
-}
-
-static int ide_wait_not_busy(size_t *cx, size_t *cy)
-{
-    for (uint32_t t = 0; t < IDE_TIMEOUT; t++)
-    {
-        uint8_t st = inb(IDE_STATUS);
-        if (st & ATA_ERR)
-        {
-            print("IDE ERR during wait_not_busy\n", cx, cy);
-            return -1;
-        }
-        if (!(st & ATA_BSY))
-            return 0;
-        io_delay();
-    }
-    print("IDE timeout: BSY never cleared\n", cx, cy);
-    return -1;
-}
-
-static int ide_read_sector(uint32_t lba, uint8_t *buf, size_t *cx, size_t *cy)
-{
-    if (ide_wait_not_busy(cx, cy) != 0)
-        return -1;
-
-    outb(IDE_FEATURES, 0);
-    outb(IDE_SECCOUNT, 1);
-    outb(IDE_LBA0, lba & 0xFF);
-    outb(IDE_LBA1, (lba >> 8) & 0xFF);
-    outb(IDE_LBA2, (lba >> 16) & 0xFF);
-    outb(IDE_LBA3, 0xE0 | ((lba >> 24) & 0x0F));
-
-    outb(IDE_CMD, 0x20);
-    io_delay();
-
-    for (uint32_t t = 0; t < IDE_TIMEOUT; t++)
-    {
-        uint8_t st = inb(IDE_STATUS);
-        if (st & ATA_ERR)
-        {
-            print("IDE read error bit set\n", cx, cy);
-            return -1;
-        }
-        if (!(st & ATA_BSY) && (st & ATA_DRQ))
-        {
-            for (int i = 0; i < 256; i++)
-            {
-                uint16_t w = inw(IDE_DATA);
-                buf[i * 2 + 0] = (uint8_t)(w & 0xFF);
-                buf[i * 2 + 1] = (uint8_t)(w >> 8);
-            }
-            return 0;
-        }
-        io_delay();
-    }
-    print("IDE read timeout waiting DRQ\n", cx, cy);
-    return -1;
-}
-
-static int ide_write_sector(uint32_t lba, const uint8_t *buf, size_t *cx, size_t *cy)
-{
-    if (ide_wait_not_busy(cx, cy) != 0)
-        return -1;
-
-    outb(IDE_FEATURES, 0);
-    outb(IDE_SECCOUNT, 1);
-    outb(IDE_LBA0, lba & 0xFF);
-    outb(IDE_LBA1, (lba >> 8) & 0xFF);
-    outb(IDE_LBA2, (lba >> 16) & 0xFF);
-    outb(IDE_LBA3, 0xE0 | ((lba >> 24) & 0x0F));
-    outb(IDE_CMD, 0x30);
-    io_delay();
-
-    for (uint32_t t = 0; t < IDE_TIMEOUT; t++)
-    {
-        uint8_t st = inb(IDE_STATUS);
-        if (st & ATA_ERR)
-        {
-            print("IDE write: ERR bit set, status=", cx, cy);
-            print_hex8(st, cx, cy);
-            print("\n", cx, cy);
-            return -1;
-        }
-        if (!(st & ATA_BSY) && (st & ATA_DRQ))
-        {
-            for (int i = 0; i < 256; i++)
-            {
-                uint16_t word = buf[i * 2] | ((uint16_t)buf[i * 2 + 1] << 8);
-                outw(IDE_DATA, word);
-            }
-            break;
-        }
-        io_delay();
-    }
-
-    if (ide_wait_not_busy(cx, cy) != 0)
-    {
-        print("write: final wait busy failed\n", cx, cy);
-        return -1;
-    }
-
-    outb(IDE_CMD, 0xE7);
-    if (ide_wait_not_busy(cx, cy) != 0)
-    {
-        print("write: flush cache warning, ignored\n", cx, cy);
-    }
-
-    uint8_t st = inb(IDE_STATUS);
-    if (st & ATA_ERR)
-    {
-        print("write: post write error\n", cx, cy);
-        return -1;
-    }
-    return 0;
-}
-
 static void cmd_partinfo(size_t *cx, size_t *cy)
 {
-    uint8_t buf[512];
+    static uint8_t buf[512];
     if (ide_read_sector(MBR_LBA, buf, cx, cy) != 0)
     {
         print("partinfo: read MBR failed\n", cx, cy);
@@ -299,7 +165,7 @@ static void cmd_partinfo(size_t *cx, size_t *cy)
 
 static void cmd_fatinfo(size_t *cx, size_t *cy)
 {
-    uint8_t buf[512];
+    static uint8_t buf[512];
     if (ide_read_sector(FAT_START_LBA, buf, cx, cy) != 0)
     {
         print("fatinfo: read failed\n", cx, cy);
@@ -325,6 +191,53 @@ static void cmd_fatinfo(size_t *cx, size_t *cy)
 
     print("root entries: ", cx, cy);
     print_dec(bpb->root_entry_count, cx, cy);
+    print("\n", cx, cy);
+}
+
+static void cmd_diskread(const char *arg, size_t *cx, size_t *cy)
+{
+    static uint8_t buf[512];
+    uint32_t lba;
+    if (!atoi_d(arg, &lba))
+    {
+        print("diskread: need sector number\n", cx, cy);
+        return;
+    }
+    if (ide_read_sector(lba, buf, cx, cy) != 0)
+    {
+        print("diskread: IDE failed\n", cx, cy);
+        return;
+    }
+    print("sector ", cx, cy);
+    print_dec(lba, cx, cy);
+    print(" (first 16 bytes):\n", cx, cy);
+
+    for (int i = 0; i < 16; i++)
+    {
+        print_hex8(buf[i], cx, cy);
+        vga_putc(' ', cx, cy);
+    }
+    print("\n... truncated\n", cx, cy);
+}
+
+static void cmd_diskwrite(const char *arg, size_t *cx, size_t *cy)
+{
+    static uint8_t buf[512];
+    uint32_t lba;
+    if (!atoi_d(arg, &lba))
+    {
+        print("diskwrite: need sector number\n", cx, cy);
+        return;
+    }
+    for (int i = 0; i < 512; i++)
+        buf[i] = (uint8_t)('A' + (i % 26));
+    if (ide_write_sector(lba, buf, cx, cy) != 0)
+    {
+        print("diskwrite: IDE error\n", cx, cy);
+        return;
+    }
+    print("wrote test pattern to sector ", cx, cy);
+    print_dec(lba, cx, cy);
     print("\n", cx, cy);
 }
 
@@ -357,53 +270,6 @@ static void cmd_memtest(size_t *cx, size_t *cy)
     {
         print("alloc failed\n", cx, cy);
     }
-}
-
-static void cmd_diskread(const char *arg, size_t *cx, size_t *cy)
-{
-    uint32_t lba;
-    if (!atoi_d(arg, &lba))
-    {
-        print("diskread: need sector number\n", cx, cy);
-        return;
-    }
-    uint8_t buf[512];
-    if (ide_read_sector(lba, buf, cx, cy) != 0)
-    {
-        print("diskread: IDE failed\n", cx, cy);
-        return;
-    }
-    print("sector ", cx, cy);
-    print_dec(lba, cx, cy);
-    print(" (first 16 bytes):\n", cx, cy);
-
-    for (int i = 0; i < 16; i++)
-    {
-        print_hex8(buf[i], cx, cy);
-        vga_putc(' ', cx, cy);
-    }
-    print("\n... truncated\n", cx, cy);
-}
-
-static void cmd_diskwrite(const char *arg, size_t *cx, size_t *cy)
-{
-    uint32_t lba;
-    if (!atoi_d(arg, &lba))
-    {
-        print("diskwrite: need sector number\n", cx, cy);
-        return;
-    }
-    uint8_t buf[512] = {0};
-    for (int i = 0; i < 512; i++)
-        buf[i] = (uint8_t)('A' + (i % 26));
-    if (ide_write_sector(lba, buf, cx, cy) != 0)
-    {
-        print("diskwrite: IDE error\n", cx, cy);
-        return;
-    }
-    print("wrote test pattern to sector ", cx, cy);
-    print_dec(lba, cx, cy);
-    print("\n", cx, cy);
 }
 
 static void run_cmd(const char *cmdline, size_t *cx, size_t *cy)
